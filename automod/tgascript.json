@@ -1,8 +1,8 @@
 {
   "id": "automod",
   "name": "automod",
-  "version": "1.1.3",
-  "build": 5,
+  "version": "1.2.0",
+  "build": 6,
   "author": "vipa-ch-cloud",
   "entry": "automod.py",
   "description_en": "Keeps Telegram groups tidy: an LLM reads messages against the chat rules and asks Iris to punish offenders.",
@@ -33,13 +33,13 @@
     ],
     "files": "config dir only (api.json, proxy.json, automod.json, state)"
   },
-  "changelog_en": "Ads sent by a bot account are only deleted, with no punishment (setting bot_ads_delete_only, on by default).",
-  "changelog_ru": "Реклама от бота теперь только удаляется, без наказания (настройка bot_ads_delete_only, по умолчанию включена).",
+  "changelog_en": "Strictness levels (.amlevel, softer by default) and judging in context: friendly banter is not punished. Own instructions to the AI (.amprompt). Full ignore of bots and cards (.ambots, .amign @bot). Bot commands such as call are not punished.",
+  "changelog_ru": "Уровни строгости (.amlevel, по умолчанию мягче) и суд по контексту: дружеские подколы не наказываются. Свои указания для ИИ (.amprompt). Полный игнор ботов и карточек (.ambots, .amign @бот). Команды ботам вроде «калл» не наказываются.",
   "title_ru": "Автомодератор",
   "title_en": "Auto Moderator",
   "icon": "shield",
   "color": "#3F7D2A",
   "repo": "https://github.com/vipa-ch-cloud/TgAutoS",
-  "published": "2026-11-07",
+  "published": "2026-11-30",
   "homepage": "https://github.com/vipa-ch-cloud/TgAutoS"
 }

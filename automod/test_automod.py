@@ -1717,5 +1717,371 @@ class IgnoreCommands(Batching):
         self.assertEqual(bot.client.sent, [])
 
 
+class Update12(unittest.TestCase):
+    """Shared helpers of the 1.2 tests; the borrowed ones bring no tests with them."""
+
+    setUp = Batching.setUp
+    tearDown = Batching.tearDown
+    run_cmd = IgnoreCommands.run_cmd
+    feed = Batching.feed
+
+    def make_bot(self, answer='{"violations": []}', **settings):
+        bot = Batching.make_bot(self, answer)
+        bot.settings = dict(SETTINGS, ad_punish_delay=0, **settings)
+        return bot
+
+    def deliver(self, bot, mid, user, text, reply_to=None, bot_sender=False, **extra):
+        event = fake_event(-1001, mid, user, text, bot=bot_sender, **extra)
+        event.message.reply_to_msg_id = reply_to
+        asyncio.run(bot.on_message(event))
+
+    def buffered(self, bot):
+        return [m["id"] for m in bot.state.chat(-1001)["buffer"]]
+
+
+def answer(*violations):
+    return json.dumps({"violations": list(violations)})
+
+
+def insult(mid, **extra):
+    return dict(v(mid, "mute", "2.1", 60, "insult", "оскорбление"), **extra)
+
+
+class FullIgnore(Update12):
+    AD = "заходи t.me/+AbCdEf12345"
+
+    def test_bots_are_seen_by_default(self):
+        bot = self.make_bot(delete_bot_ads=False)
+        self.assertFalse(bot.ignore_bots())
+        self.deliver(bot, 5, 600, "карточка дня", bot_sender=True)
+        self.deliver(bot, 6, 601, "моя карта", via_bot_id=900)
+        self.assertEqual(self.buffered(bot), [5, 6])
+
+    def test_ignore_all_bots_toggle(self):
+        bot = self.make_bot(delete_bot_ads=True)
+        self.run_cmd(bot, ".ambots on")
+        self.assertIn("включён", bot.client.sent[-1][1])
+        self.assertTrue(automod.State(self.dir / "state.json").ignore_bots)
+        sent = len(bot.client.sent)
+        self.deliver(bot, 5, 600, self.AD, bot_sender=True)
+        self.deliver(bot, 6, 601, self.AD, via_bot_id=900)
+        self.deliver(bot, 7, 602, "привет")
+        self.assertEqual(self.buffered(bot), [7])
+        self.assertEqual(bot.client.deleted, [])
+        self.assertEqual(len(bot.client.sent), sent)
+        self.run_cmd(bot, ".ambots off")
+        self.assertFalse(bot.ignore_bots())
+
+    def test_setting_and_command_override(self):
+        bot = self.make_bot(ignore_bots=True)
+        self.assertTrue(bot.ignore_bots())
+        self.run_cmd(bot, ".ambots off")
+        self.assertFalse(bot.ignore_bots())
+
+    def test_ignored_via_bot_card(self):
+        bot = self.make_bot(delete_bot_ads=True)
+        bot.state.ignore(900)
+        self.deliver(bot, 6, 601, self.AD, via_bot_id=900)
+        self.deliver(bot, 7, 601, "обычное сообщение")
+        self.assertEqual(self.buffered(bot), [7])
+        self.assertEqual(bot.client.deleted, [])
+
+    def test_reply_to_card_ignores_the_bot_not_the_person(self):
+        bot = self.make_bot()
+        self.deliver(bot, 6, 601, "карта", via_bot_id=900)
+        self.deliver(bot, 7, 601, "обычное")
+        event = fake_event(-1001, 50, 1, ".amign")
+        event.get_reply_message = mock.AsyncMock(
+            return_value=SimpleNamespace(sender_id=601, via_bot_id=900))
+        asyncio.run(bot.on_command(event))
+        self.assertEqual(bot.state.ignored, [900])
+        self.assertIn("бот 900", bot.client.sent[-1][1])
+        self.assertEqual(self.buffered(bot), [7])
+
+    def test_by_username_and_id(self):
+        bot = self.make_bot()
+        bot.client.get_entity = mock.AsyncMock(return_value=SimpleNamespace(id=555))
+        self.run_cmd(bot, ".amign @some_bot")
+        bot.client.get_entity.assert_awaited_with("some_bot")
+        self.run_cmd(bot, ".amign 777")
+        self.assertEqual(bot.state.ignored, [555, 777])
+        self.run_cmd(bot, ".amunign https://t.me/some_bot")
+        self.assertEqual(bot.state.ignored, [777])
+
+    def test_bad_username_stores_nothing(self):
+        bot = self.make_bot()
+        bot.client.get_entity = mock.AsyncMock(side_effect=ValueError("no such user"))
+        self.run_cmd(bot, ".amign @nobody")
+        self.assertIn("не удалось найти", bot.client.sent[-1][1])
+        bot.client.get_entity = mock.AsyncMock(return_value=SimpleNamespace(id=5, title="Чат"))
+        self.run_cmd(bot, ".amign @somechat")
+        self.assertIn("чат или канал", bot.client.sent[-1][1])
+        self.assertEqual(bot.state.ignored, [])
+
+    def test_ignored_entries_hidden_from_model(self):
+        bot = self.make_bot(answer(insult(2, explicit_ban=True)))
+        for mid, user in ((1, 500), (2, 600), (3, 501)):
+            bot.state.add_message(-1001, msg(mid, user, f"текст {mid}"))
+        bot.state.chat(-1001)["buffer"][1]["via_bot_id"] = 900
+        bot.state.ignore_bots = True
+        asyncio.run(bot.moderate(-1001))
+        self.assertNotIn("[2]", bot.backend.calls[0][1])
+        self.assertEqual(bot.client.sent, [])
+        self.assertEqual(self.buffered(bot), [])
+
+
+class AlreadyPunishedWithIgnore(unittest.TestCase):
+    setUp = AlreadyPunished.setUp
+    tearDown = AlreadyPunished.tearDown
+    make_bot = AlreadyPunished.make_bot
+    violation = AlreadyPunished.violation
+    punish = AlreadyPunished.punish
+    skips = AlreadyPunished.skips
+
+    def test_ignored_iris_confirmation_still_counts(self):
+        bot = self.make_bot(ignore_bots=True)
+        bot.state.ignore(77)
+        iris = SimpleNamespace(username="iris_cm_bot")
+        bot.client.replies[42] = [SimpleNamespace(message="Пользователь замучен", sender_id=77,
+                                                  get_sender=mock.AsyncMock(return_value=iris))]
+        self.assertFalse(self.punish(bot))
+        self.assertEqual(bot.client.sent, [])
+        self.assertEqual(len(self.skips()), 1)
+
+
+class TriggerWords(Update12):
+    def check(self, text, **message):
+        return automod.is_bot_command(SimpleNamespace(**message), text, SETTINGS)
+
+    def test_commands(self):
+        for text in ("калл", "Калл всех", "калл @all", "ирис, кто я", "Ирис кто ты",
+                     "целестиана профиль", "!кто я", "/start@some_bot", "call"):
+            self.assertTrue(self.check(text), text)
+
+    def test_not_commands(self):
+        for text in ("", "привет всем", "! ты тупой", "!!!", "калловый ты человек",
+                     "калл " + "ты полный урод " * 4, "ирис ты тупая и все вы тут тоже идиоты",
+                     "калл\nты урод", "калл http://x.example", "калл заходи t.me/chan",
+                     "калл @evil_bot", "ты калл"):
+            self.assertFalse(self.check(text), text)
+        self.assertFalse(self.check("калл", via_bot_id=900))
+        self.assertFalse(self.check("калл", fwd_from=object()))
+        self.assertFalse(self.check("калл", reply_markup=object()))
+
+    def test_command_is_marked_and_insult_only(self):
+        bot = self.make_bot(answer(v(1, category="flood"), insult(2, explicit_ban=True)))
+        self.deliver(bot, 1, 500, "калл всех")
+        self.deliver(bot, 2, 501, "ирис дебил")
+        batch = bot.state.chat(-1001)["buffer"]
+        self.assertTrue(batch[0]["command"] and batch[1]["command"])
+        text = automod.build_batch_text("правила", batch, set())
+        self.assertIn("[команда боту]", text)
+        kept = automod.drop_lenient(automod.parse_violations(bot.backend.answer), batch, 2)
+        self.assertEqual([x["message_id"] for x in kept], [2])
+
+    def test_bot_sender_is_never_a_command_and_its_ad_goes(self):
+        bot = self.make_bot(delete_bot_ads=True)
+        self.deliver(bot, 9, 600, "!жми t.me/+AbCdEf12345", bot_sender=True)
+        self.assertEqual(bot.client.deleted, [9])
+
+    def test_custom_list(self):
+        settings = dict(SETTINGS, ignore_words=["фарма"], ignore_prefixes=[])
+        self.assertTrue(automod.is_bot_command(SimpleNamespace(), "Фарма", settings))
+        self.assertFalse(automod.is_bot_command(SimpleNamespace(), "!кто я", settings))
+
+
+class CustomPrompt(Update12):
+    OWN = "не трогай мат {без обид} {0} %s"
+
+    def test_set_show_clear_persist(self):
+        bot = self.make_bot()
+        self.run_cmd(bot, ".amprompt")
+        self.assertIn("нет", bot.client.sent[-1][1])
+        self.run_cmd(bot, ".amprompt " + self.OWN)
+        self.assertEqual(automod.State(self.dir / "state.json").chat(-1001)["prompt"], self.OWN)
+        self.run_cmd(bot, ".amprompt")
+        self.assertIn(self.OWN, bot.client.sent[-1][1])
+        prompt = bot.system_prompt(-1001)
+        self.assertIn(self.OWN, prompt)
+        self.assertGreater(prompt.rindex('"violations"'), prompt.index(self.OWN))
+        self.assertNotIn(self.OWN, bot.system_prompt(-1002))
+        self.run_cmd(bot, ".amprompt clear")
+        self.assertNotIn(self.OWN, bot.system_prompt(-1001))
+
+    def test_multiline_cap_and_global_setting(self):
+        bot = self.make_bot(custom_prompt="общее правило")
+        self.run_cmd(bot, ".amprompt первая\nвторая")
+        prompt = bot.system_prompt(-1001)
+        self.assertIn("общее правило\nпервая\nвторая", prompt)
+        self.assertIn("общее правило", bot.system_prompt(-1002))
+        self.run_cmd(bot, ".amprompt " + "я" * (automod.PROMPT_MAX + 5))
+        self.assertEqual(len(bot.state.chat(-1001)["prompt"]), automod.PROMPT_MAX)
+        self.assertIn("обрезаны", bot.client.sent[-1][1])
+
+    def test_reaches_backend_in_every_check(self):
+        bot = self.make_bot()
+        bot.state.chat(-1001)["prompt"] = self.OWN
+        bot.state.add_message(-1001, msg(1, 500))
+        asyncio.run(bot.moderate(-1001))
+        asyncio.run(bot.moderate(-1001, [msg(2, 500)]))  # .ams
+        bot.client.history = [SimpleNamespace(
+            id=3, message="старое", action=None, media=None, sender_id=600, reply_to_msg_id=None,
+            get_sender=mock.AsyncMock(return_value=SimpleNamespace(
+                id=600, username="u", bot=False, first_name="H")))]
+        asyncio.run(bot.scan_history(-1001))  # .amt
+        self.assertEqual(len(bot.backend.calls), 3)
+        for system, _ in bot.backend.calls:
+            self.assertIn(self.OWN, system)
+
+
+class Strictness(Update12):
+    def test_default_command_status_persist(self):
+        bot = self.make_bot()
+        self.assertEqual(automod.DEFAULTS["strictness"], 2)
+        self.assertEqual(bot.level(-1001), 2)
+        self.assertIn("УРОВЕНЬ СТРОГОСТИ: обычный.", bot.system_prompt(-1001))
+        self.run_cmd(bot, ".amlevel 1")
+        self.assertEqual(automod.State(self.dir / "state.json").chat(-1001)["strictness"], 1)
+        self.assertIn("УРОВЕНЬ СТРОГОСТИ: мягкий.", bot.system_prompt(-1001))
+        self.run_cmd(bot, ".automod status")
+        self.assertIn("Строгость: 1 (мягкий)", bot.client.sent[-1][1])
+        self.run_cmd(bot, ".amlevel 9")
+        self.assertEqual(bot.level(-1001), 1)
+
+    def test_setting_values(self):
+        for value, level in ((3, 3), ("1", 1), (7, 3), (0, 1), ("мягко", 2), (None, 2)):
+            self.assertEqual(self.make_bot(strictness=value).level(-1001), level, value)
+
+    def test_lenient_filter(self):
+        batch = [msg(1, 500), msg(2, 501), dict(msg(3, 502), context=True)]
+        def kept(level, **extra):
+            return [x["message_id"] for x in automod.drop_lenient(
+                automod.parse_violations(answer(insult(1, **extra))), batch, level)]
+        for level in (1, 2, 3):
+            self.assertEqual(kept(level, target_reaction="friendly"), [])
+            self.assertEqual(kept(level, target_reaction="hurt"), [1])
+            self.assertEqual(kept(level, target_reaction="friendly", explicit_ban=True), [1])
+            self.assertEqual(kept(level, target_reaction="friendly", explicit_ban="false"), [])
+        self.assertEqual(kept(1, target_reaction="none"), [])
+        self.assertEqual(kept(2, target_reaction="none"), [1])
+        self.assertEqual(automod.drop_lenient(
+            automod.parse_violations(answer(insult(3), insult(99))), batch, 2), [])
+
+
+class BanterCase(Update12):
+    """The rules allow jabs, someone writes "долбаеб", the addressee is not offended."""
+
+    RULES = "2.1 Оскорбления: мут. Шутливые подколы разрешены, если не задевают."
+
+    def chat(self, reply_of_model, filler=8):
+        bot = self.make_bot(reply_of_model, delete_bot_ads=False, batch_size=50)
+        bot.state.chat(-1001)["rules"] = self.RULES
+        self.deliver(bot, 1, 500, "опять ключи в холодильнике оставил")
+        self.deliver(bot, 2, 501, "долбаеб", reply_to=1)
+        self.deliver(bot, 3, 500, "ахах да, сам в шоке", reply_to=2)
+        for mid in range(4, 4 + filler):
+            self.deliver(bot, mid, 600 + mid, "про другое")
+        return bot
+
+    def test_model_gets_rules_links_and_reaction(self):
+        bot = self.chat(answer())
+        asyncio.run(bot.moderate(-1001))
+        system, text = bot.backend.calls[0]
+        self.assertIn("подколы разрешены", text)
+        lines = {line.split("]")[0]: line for line in text.splitlines() if line.startswith("[")}
+        self.assertIn("(ответ на 1)", lines["[2"])
+        self.assertIn("(ответ на 2)", lines["[3"])
+        self.assertIn("ахах да, сам в шоке", lines["[3"])
+        for phrase in ("Суди по контексту", "ПОСЛЕ него", "не задевают", "УРОВЕНЬ СТРОГОСТИ"):
+            self.assertIn(phrase, system)
+        self.assertEqual(bot.client.sent, [])
+
+    def test_friendly_verdict_sends_nothing(self):
+        for level in (1, 2, 3):
+            bot = self.chat(answer(insult(2, target_reaction="friendly")))
+            bot.state.chat(-1001)["strictness"] = level
+            asyncio.run(bot.moderate(-1001))
+            self.assertEqual(bot.client.sent, [], level)
+
+    def test_hurt_addressee_is_still_protected(self):
+        bot = self.chat(answer(insult(2, target_reaction="hurt")))
+        asyncio.run(bot.moderate(-1001))
+        self.assertEqual(len(bot.client.sent), 1)
+
+
+class Deferral(Update12):
+    def fill(self, bot, count=12):
+        for mid in range(1, count + 1):
+            bot.state.add_message(-1001, msg(mid, 500 + mid, f"текст {mid}"))
+
+    def test_tail_waits_once(self):
+        bot = self.make_bot(answer(insult(11, target_reaction="none")), batch_size=12)
+        self.fill(bot)
+        asyncio.run(bot.moderate(-1001))
+        self.assertEqual(bot.client.sent, [])
+        kept = bot.state.chat(-1001)["buffer"]
+        self.assertEqual([m["id"] for m in kept], [8, 9, 10, 11, 12])
+        self.assertEqual([m["id"] for m in kept if m.get("context")], [8, 9, 10])
+        self.assertTrue(kept[3]["deferred"])
+        self.fill_more(bot)
+        asyncio.run(bot.moderate(-1001))
+        self.assertIn("[контекст]", bot.backend.calls[1][1])
+        self.assertEqual(len(bot.client.sent), 1)
+        self.assertNotIn(11, self.buffered(bot))
+
+    def fill_more(self, bot):
+        for mid in range(13, 20):
+            bot.state.add_message(-1001, msg(mid, 500 + mid, f"текст {mid}"))
+
+    def test_no_wait_when_clear_strict_or_manual(self):
+        for extra, level, manual in (({"target_reaction": "hurt"}, 2, False),
+                                     ({"explicit_ban": True}, 2, False),
+                                     ({}, 3, False), ({}, 2, True)):
+            bot = self.make_bot(answer(insult(12, **extra)), batch_size=12)
+            bot.state.chats.pop("-1001")
+            bot.state.chat(-1001).update(enabled=True, strictness=level)
+            self.fill(bot)
+            batch = list(bot.state.chat(-1001)["buffer"]) if manual else None
+            asyncio.run(bot.moderate(-1001, batch))
+            self.assertEqual(len(bot.client.sent), 1, (extra, level, manual))
+            self.assertEqual(self.buffered(bot), [])
+
+
+class NewCommandParsing(unittest.TestCase):
+    def test_parse(self):
+        def parse(text):
+            found = automod.parse_command(text)
+            return {k: x for k, x in found.items() if k != "rules"}
+        self.assertEqual(parse(".amign @abc"), {"action": "ign", "arg": "@abc"})
+        self.assertEqual(parse(".amunign"), {"action": "unign"})
+        self.assertEqual(parse(".ambots вкл"), {"action": "bots", "value": True})
+        self.assertEqual(parse(".ambots"), {"action": "bots", "value": None})
+        self.assertEqual(parse(".ambots maybe"), {"action": "help"})
+        self.assertEqual(parse(".amlevel 3"), {"action": "level", "value": 3})
+        self.assertEqual(parse(".amlevel 4"), {"action": "help"})
+        self.assertEqual(parse(".amprompt a\nb"), {"action": "prompt", "value": "a\nb"})
+        self.assertEqual(parse(".amprompt"), {"action": "prompt", "value": None})
+        for text in (".amign", ".amunign @a", ".amignlist", ".ambots on", ".amlevel 1",
+                     ".amprompt x"):
+            self.assertRegex(text, automod.HANDLER_PATTERN)
+
+    def test_form_matches_defaults(self):
+        path = Path(automod.__file__).with_name("config.schema.json")
+        fields = {}
+        def walk(node):
+            if isinstance(node, dict):
+                if "key" in node:
+                    fields[node["key"]] = node
+                for child in node.values():
+                    walk(child)
+            elif isinstance(node, list):
+                for child in node:
+                    walk(child)
+        walk(json.loads(path.read_text(encoding="utf-8")))
+        for key in ("strictness", "custom_prompt", "ignore_bots", "ignore_words",
+                    "ignore_prefixes"):
+            self.assertEqual(fields[key]["default"], automod.DEFAULTS[key], key)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
